@@ -11,6 +11,7 @@ and Apple Silicon (asahi/macsmc).
 import glob
 import json
 import os
+import select
 import shutil
 import signal
 import subprocess
@@ -38,14 +39,11 @@ def handle_signal(_signum, _frame):
     stop_event.set()
 
 
-def stop_helper(proc):
+def stop_helper(proc, thread=None):
     if proc is None:
         return
-    try:
-        if proc.stdout is not None:
-            proc.stdout.close()
-    except OSError:
-        pass
+    # Terminate/kill the helper process FIRST before touching proc.stdout so
+    # closing a buffered stream can never block on a reader thread's read lock.
     if proc.poll() is None:
         try:
             proc.terminate()
@@ -56,6 +54,14 @@ def stop_helper(proc):
                 proc.wait(timeout=0.5)
             except (OSError, subprocess.TimeoutExpired):
                 pass
+        except OSError:
+            pass
+    if thread is not None:
+        thread.join(timeout=0.5)
+    if thread is None or not thread.is_alive():
+        try:
+            if proc.stdout is not None:
+                proc.stdout.close()
         except OSError:
             pass
 
@@ -380,8 +386,7 @@ def start_hexstat_reader():
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             stdin=subprocess.DEVNULL,
-            text=True,
-            bufsize=1,
+            bufsize=0,
             close_fds=True,
         )
     except OSError:
@@ -397,10 +402,30 @@ def start_hexstat_reader():
         if stream is None:
             return
         try:
-            for line in stream:
-                if stop_event.is_set():
-                    break
-                line = line.strip()
+            fd = stream.fileno()
+        except (OSError, ValueError):
+            return
+        buf = b""
+        while not stop_event.is_set():
+            try:
+                ready, _, _ = select.select([fd], [], [], 0.2)
+            except (OSError, ValueError):
+                break
+            if not ready:
+                continue
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            buf += chunk
+            # Guard against unbounded memory growth if a helper emits no newlines
+            if len(buf) > 16384:
+                buf = buf[-4096:]
+            while b"\n" in buf:
+                raw_line, buf = buf.split(b"\n", 1)
+                line = raw_line.decode("utf-8", errors="ignore").strip()
                 if not line or len(line) > 4096:
                     continue
                 try:
@@ -418,8 +443,6 @@ def start_hexstat_reader():
                     if isinstance(temp, (int, float)) and -40.0 <= float(temp) <= 150.0:
                         npu_state["temp"] = round(float(temp), 1)
                     npu_state["online"] = online
-        except (OSError, ValueError):
-            pass
 
     t = threading.Thread(target=reader, daemon=True)
     t.start()
@@ -547,9 +570,7 @@ def main():
                 break
     finally:
         stop_event.set()
-        stop_helper(helper_proc)
-        if helper_thread is not None:
-            helper_thread.join(timeout=0.5)
+        stop_helper(helper_proc, helper_thread)
 
 
 if __name__ == "__main__":
