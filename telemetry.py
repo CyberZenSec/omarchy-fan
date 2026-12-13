@@ -8,7 +8,6 @@ hexstat on PATH), AMD (amdgpu gpu_busy_percent), Intel (i915/xe DRM fdinfo),
 and Apple Silicon (asahi/macsmc).
 """
 
-import ctypes
 import glob
 import json
 import os
@@ -19,12 +18,9 @@ import sys
 import threading
 import time
 
-PR_SET_PDEATHSIG = 1
-
 stop_event = threading.Event()
 npu_lock = threading.Lock()
 npu_state = {"busy": None, "temp": None, "online": False}
-hexstat_proc = None
 
 # DRM fdinfo driver -> preferred engine key(s) in priority order
 DRM_ENGINE_KEYS = {
@@ -38,18 +34,28 @@ DRM_ENGINE_KEYS = {
 }
 
 
-def set_pdeathsig():
-    try:
-        ctypes.CDLL("libc.so.6").prctl(PR_SET_PDEATHSIG, signal.SIGTERM)
-    except Exception:
-        pass
-
-
 def handle_signal(_signum, _frame):
     stop_event.set()
-    if hexstat_proc is not None:
+
+
+def stop_helper(proc):
+    if proc is None:
+        return
+    try:
+        if proc.stdout is not None:
+            proc.stdout.close()
+    except OSError:
+        pass
+    if proc.poll() is None:
         try:
-            hexstat_proc.terminate()
+            proc.terminate()
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+                proc.wait(timeout=0.5)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
         except OSError:
             pass
 
@@ -358,24 +364,40 @@ def find_hexstat():
 
 
 def start_hexstat_reader():
-    global hexstat_proc
+    """Start hexstat synchronously on the main thread (no preexec_fn, no
+    fork-from-thread) and spawn a daemon thread only to read its stdout.
+    Returns (proc, thread), either of which may be None.
+    """
+    if stop_event.is_set():
+        return None, None
     hexstat_bin = find_hexstat()
     if not hexstat_bin:
-        return
+        return None, None
+
+    try:
+        proc = subprocess.Popen(
+            [hexstat_bin, "--json", "--interval", "1000"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            bufsize=1,
+            close_fds=True,
+        )
+    except OSError:
+        return None, None
+
+    # If SIGTERM/SIGINT arrived while Popen was starting, stop immediately.
+    if stop_event.is_set():
+        stop_helper(proc)
+        return None, None
 
     def reader():
-        global hexstat_proc
+        stream = proc.stdout
+        if stream is None:
+            return
         try:
-            hexstat_proc = subprocess.Popen(
-                [hexstat_bin, "--json", "--interval", "1000"],
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                bufsize=1,
-                preexec_fn=set_pdeathsig,
-            )
-            assert hexstat_proc.stdout is not None
-            for line in hexstat_proc.stdout:
+            for line in stream:
                 if stop_event.is_set():
                     break
                 line = line.strip()
@@ -396,18 +418,12 @@ def start_hexstat_reader():
                     if isinstance(temp, (int, float)) and -40.0 <= float(temp) <= 150.0:
                         npu_state["temp"] = round(float(temp), 1)
                     npu_state["online"] = online
-        except OSError:
+        except (OSError, ValueError):
             pass
-        finally:
-            if hexstat_proc is not None:
-                try:
-                    hexstat_proc.terminate()
-                    hexstat_proc.wait(timeout=1)
-                except Exception:
-                    pass
 
     t = threading.Thread(target=reader, daemon=True)
     t.start()
+    return proc, t
 
 
 def main():
@@ -423,111 +439,117 @@ def main():
     ssd_stat_paths = discover_block_stats()
     wifi_rx_path, wifi_tx_path, wifi_state_path = discover_wifi_net()
 
-    start_hexstat_reader()
+    helper_proc, helper_thread = start_hexstat_reader()
 
-    prev_cpu = read_cpu_times()
-    prev_gpu = {} if gpu_busy_sysfs else scan_drm_gpu_clients(uid)
-    prev_ssd = read_ssd_bytes(ssd_stat_paths)
-    prev_wifi = read_wifi_bytes(wifi_rx_path, wifi_tx_path)
-    prev_t = time.monotonic_ns()
+    try:
+        prev_cpu = read_cpu_times()
+        prev_gpu = {} if gpu_busy_sysfs else scan_drm_gpu_clients(uid)
+        prev_ssd = read_ssd_bytes(ssd_stat_paths)
+        prev_wifi = read_wifi_bytes(wifi_rx_path, wifi_tx_path)
+        prev_t = time.monotonic_ns()
 
-    first_sleep = 0.35
+        first_sleep = 0.35
 
-    while not stop_event.is_set():
-        stop_event.wait(first_sleep)
-        first_sleep = 1.0
-        if stop_event.is_set():
-            break
+        while not stop_event.is_set():
+            stop_event.wait(first_sleep)
+            first_sleep = 1.0
+            if stop_event.is_set():
+                break
 
-        now_t = time.monotonic_ns()
-        elapsed_ns = now_t - prev_t
+            now_t = time.monotonic_ns()
+            elapsed_ns = now_t - prev_t
 
-        # CPU %
-        cur_cpu = read_cpu_times()
-        cpu_pct = None
-        if prev_cpu and cur_cpu:
-            dt = cur_cpu[0] - prev_cpu[0]
-            di = cur_cpu[1] - prev_cpu[1]
-            if dt > 0:
-                cpu_pct = round(max(0.0, min(100.0, (dt - di) * 100.0 / dt)), 1)
-        prev_cpu = cur_cpu
+            # CPU %
+            cur_cpu = read_cpu_times()
+            cpu_pct = None
+            if prev_cpu and cur_cpu:
+                dt = cur_cpu[0] - prev_cpu[0]
+                di = cur_cpu[1] - prev_cpu[1]
+                if dt > 0:
+                    cpu_pct = round(max(0.0, min(100.0, (dt - di) * 100.0 / dt)), 1)
+            prev_cpu = cur_cpu
 
-        # GPU % (prefer direct sysfs gpu_busy_percent when available, else DRM fdinfo)
-        gpu_pct = None
-        if gpu_busy_sysfs:
-            v = read_int(gpu_busy_sysfs)
-            if v is not None and 0 <= v <= 100:
-                gpu_pct = float(v)
-        else:
-            cur_gpu = scan_drm_gpu_clients(uid)
-            if elapsed_ns > 0 and (cur_gpu or prev_gpu):
-                delta_ns = 0
-                for key, eng in cur_gpu.items():
-                    prev_eng = prev_gpu.get(key)
-                    if prev_eng is not None and eng >= prev_eng:
-                        delta_ns += eng - prev_eng
-                gpu_pct = round(max(0.0, min(100.0, delta_ns * 100.0 / elapsed_ns)), 1)
-            prev_gpu = cur_gpu
+            # GPU % (prefer direct sysfs gpu_busy_percent when available, else DRM fdinfo)
+            gpu_pct = None
+            if gpu_busy_sysfs:
+                v = read_int(gpu_busy_sysfs)
+                if v is not None and 0 <= v <= 100:
+                    gpu_pct = float(v)
+            else:
+                cur_gpu = scan_drm_gpu_clients(uid)
+                if elapsed_ns > 0 and (cur_gpu or prev_gpu):
+                    delta_ns = 0
+                    for key, eng in cur_gpu.items():
+                        prev_eng = prev_gpu.get(key)
+                        if prev_eng is not None and eng >= prev_eng:
+                            delta_ns += eng - prev_eng
+                    gpu_pct = round(max(0.0, min(100.0, delta_ns * 100.0 / elapsed_ns)), 1)
+                prev_gpu = cur_gpu
 
-        # SSD throughput (bytes/sec)
-        cur_ssd = read_ssd_bytes(ssd_stat_paths)
-        ssd_bps = None
-        if elapsed_ns > 0 and prev_ssd is not None and cur_ssd is not None and cur_ssd >= prev_ssd:
-            ssd_bps = round((cur_ssd - prev_ssd) * 1e9 / elapsed_ns)
-        prev_ssd = cur_ssd
+            # SSD throughput (bytes/sec)
+            cur_ssd = read_ssd_bytes(ssd_stat_paths)
+            ssd_bps = None
+            if elapsed_ns > 0 and prev_ssd is not None and cur_ssd is not None and cur_ssd >= prev_ssd:
+                ssd_bps = round((cur_ssd - prev_ssd) * 1e9 / elapsed_ns)
+            prev_ssd = cur_ssd
 
-        # Wi-Fi throughput (bytes/sec)
-        cur_wifi = read_wifi_bytes(wifi_rx_path, wifi_tx_path)
-        wifi_bps = None
-        wifi_up = read_str(wifi_state_path).lower() == "up" if wifi_state_path else False
-        if elapsed_ns > 0 and prev_wifi is not None and cur_wifi is not None and cur_wifi >= prev_wifi:
-            wifi_bps = round((cur_wifi - prev_wifi) * 1e9 / elapsed_ns)
-        prev_wifi = cur_wifi
+            # Wi-Fi throughput (bytes/sec)
+            cur_wifi = read_wifi_bytes(wifi_rx_path, wifi_tx_path)
+            wifi_bps = None
+            wifi_up = read_str(wifi_state_path).lower() == "up" if wifi_state_path else False
+            if elapsed_ns > 0 and prev_wifi is not None and cur_wifi is not None and cur_wifi >= prev_wifi:
+                wifi_bps = round((cur_wifi - prev_wifi) * 1e9 / elapsed_ns)
+            prev_wifi = cur_wifi
 
-        prev_t = now_t
+            prev_t = now_t
 
-        # Temperatures
-        cpu_temp = max_zone_temp(cpu_zones)
-        gpu_temp = max_zone_temp(gpu_zones)
-        npu_temp = max_zone_temp(npu_zones)
-        bat_temp, bat_power_w = read_battery_fallback(bat_psy, bat_temp_path, bat_power_path)
+            # Temperatures
+            cpu_temp = max_zone_temp(cpu_zones)
+            gpu_temp = max_zone_temp(gpu_zones)
+            npu_temp = max_zone_temp(npu_zones)
+            bat_temp, bat_power_w = read_battery_fallback(bat_psy, bat_temp_path, bat_power_path)
 
-        with npu_lock:
-            npu_pct = round(npu_state["busy"], 1) if npu_state["busy"] is not None else None
-            if npu_temp is None and npu_state["temp"] is not None:
-                npu_temp = npu_state["temp"]
+            with npu_lock:
+                npu_pct = round(npu_state["busy"], 1) if npu_state["busy"] is not None else None
+                if npu_temp is None and npu_state["temp"] is not None:
+                    npu_temp = npu_state["temp"]
 
-        # Fan + EC thermistors
-        rpm = read_int(fan_path) if fan_path else None
-        if rpm is not None and not (0 <= rpm <= 25000):
-            rpm = None
+            # Fan + EC thermistors
+            rpm = read_int(fan_path) if fan_path else None
+            if rpm is not None and not (0 <= rpm <= 25000):
+                rpm = None
 
-        ec_temps = []
-        for tp in ec_temp_paths:
-            ec_temps.append(read_temp_c(tp))
+            ec_temps = []
+            for tp in ec_temp_paths:
+                ec_temps.append(read_temp_c(tp))
 
-        payload = {
-            "cpu_pct": cpu_pct,
-            "cpu_temp": cpu_temp,
-            "gpu_pct": gpu_pct,
-            "gpu_temp": gpu_temp,
-            "npu_pct": npu_pct,
-            "npu_temp": npu_temp,
-            "ssd_temp": read_temp_c(ssd_temp_path),
-            "ssd_bps": ssd_bps,
-            "wifi_temp": read_temp_c(wifi_temp_path),
-            "wifi_bps": wifi_bps,
-            "wifi_up": wifi_up,
-            "bat_temp": bat_temp,
-            "bat_power_w": bat_power_w,
-            "rpm": rpm,
-            "ec_temps": ec_temps,
-        }
-        try:
-            sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
-            sys.stdout.flush()
-        except BrokenPipeError:
-            break
+            payload = {
+                "cpu_pct": cpu_pct,
+                "cpu_temp": cpu_temp,
+                "gpu_pct": gpu_pct,
+                "gpu_temp": gpu_temp,
+                "npu_pct": npu_pct,
+                "npu_temp": npu_temp,
+                "ssd_temp": read_temp_c(ssd_temp_path),
+                "ssd_bps": ssd_bps,
+                "wifi_temp": read_temp_c(wifi_temp_path),
+                "wifi_bps": wifi_bps,
+                "wifi_up": wifi_up,
+                "bat_temp": bat_temp,
+                "bat_power_w": bat_power_w,
+                "rpm": rpm,
+                "ec_temps": ec_temps,
+            }
+            try:
+                sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
+                sys.stdout.flush()
+            except BrokenPipeError:
+                break
+    finally:
+        stop_event.set()
+        stop_helper(helper_proc)
+        if helper_thread is not None:
+            helper_thread.join(timeout=0.5)
 
 
 if __name__ == "__main__":
