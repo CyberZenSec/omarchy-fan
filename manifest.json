@@ -1,0 +1,17 @@
+{
+  "schemaVersion": 1,
+  "id": "cyberzensec.fan",
+  "name": "Fan & Thermals",
+  "version": "1.0.0",
+  "author": "CyberZenSec",
+  "description": "Bar widget showing laptop fan speed with a live popup for CPU, GPU, NPU, SSD, Wi-Fi, battery, and EC thermals",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Fan & Thermals",
+    "description": "Shows laptop fan RPM in the bar with a popup for system thermals and utilization",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
