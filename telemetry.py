@@ -1,16 +1,23 @@
 #!/usr/bin/env python3
 """Lightweight live telemetry streamer for the cyberzensec.fan Omarchy plugin.
 
-Runs only while the popup card is open. Streams one compact JSON line per tick
-with CPU, GPU, NPU, SSD, Wi-Fi, battery, fan RPM, and EC/board temperatures.
+Supports two modes:
+  --discover   One-shot JSON discovery of fan inputs, board/EC thermistors,
+               and primary CPU temperature path (used at widget startup).
+  (default)    Runs only while the popup card is open. Streams one compact
+               JSON line per tick with CPU, GPU, NPU, SSD, Ethernet, Wi-Fi,
+               battery, fan RPMs, and board/EC temperatures.
+
 Supports Qualcomm Snapdragon (Adreno DRM fdinfo + Hexagon NPU via optional
-hexstat on PATH), AMD (amdgpu gpu_busy_percent), Intel (i915/xe DRM fdinfo),
-and Apple Silicon (asahi/macsmc).
+hexstat on PATH), AMD (amdgpu gpu_busy_percent + k10temp), Intel (i915/xe DRM
+fdinfo + coretemp), desktop SuperIO boards (nct6775/it87/etc.), and Apple
+Silicon (asahi/macsmc).
 """
 
 import glob
 import json
 import os
+import re
 import select
 import shutil
 import signal
@@ -33,6 +40,40 @@ DRM_ENGINE_KEYS = {
     "panfrost": ("drm-engine-fragment:",),
     "asahi": ("drm-engine-gpu:",),
 }
+
+GPU_HWMON_NAMES = frozenset({"amdgpu", "nouveau", "i915", "xe", "nvidia"})
+SUPERIO_PREFIXES = ("nct67", "nct66", "it87", "f718", "w83627", "lm7", "lm8", "lm9")
+EC_EXACT_NAMES = frozenset({
+    "thinkpad",
+    "dell_smm",
+    "applesmc",
+    "macsmc",
+    "cros_ec",
+    "system76",
+    "asus-ec-sensors",
+    "asus",
+    "gigabyte_wmi",
+    "acer",
+    "msi-ec",
+})
+ETH_HWMON_PREFIXES = (
+    "r8169",
+    "igc",
+    "igb",
+    "ixgbe",
+    "e1000",
+    "atlantic",
+    "aqc",
+    "bnxt",
+    "mlx",
+    "tg3",
+)
+WIFI_HWMON_PREFIXES = ("ath11k", "ath12k", "iwlwifi", "mt79", "rtw")
+RAM_HWMON_NAMES = frozenset({"spd5118", "jc42", "ee1004"})
+CHIPSET_HWMON_PREFIXES = ("prom21", "pch_")
+
+MAX_FANS = 12
+MAX_BOARD_TEMPS = 8
 
 
 def handle_signal(_signum, _frame):
@@ -66,6 +107,22 @@ def stop_helper(proc, thread=None):
             pass
 
 
+def natural_key(path):
+    base = os.path.basename(path)
+    return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", base)]
+
+
+def extract_index(filename, prefix):
+    m = re.match(rf"^{re.escape(prefix)}(\d+)", filename)
+    return int(m.group(1)) if m else 0
+
+
+def sanitize_label(raw):
+    cleaned = re.sub(r"[\r\n\t<>]+", " ", str(raw or ""))
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:40]
+
+
 def read_int(path):
     try:
         with open(path, "r") as f:
@@ -91,6 +148,15 @@ def read_temp_c(path):
     return None
 
 
+def read_rpm(path):
+    if not path:
+        return None
+    v = read_int(path)
+    if v is not None and 0 <= v <= 25000:
+        return v
+    return None
+
+
 def read_power_w(path):
     if not path:
         return None
@@ -100,12 +166,22 @@ def read_power_w(path):
     return None
 
 
+def is_superio(name_lower):
+    return name_lower.startswith(SUPERIO_PREFIXES)
+
+
+def is_ec_adapter(name_lower):
+    if not name_lower:
+        return False
+    return ("ec" in name_lower and not is_superio(name_lower)) or name_lower in EC_EXACT_NAMES
+
+
 def discover_thermal_sources():
     cpu_paths = []
     gpu_paths = []
     npu_paths = []
 
-    for z in sorted(glob.glob("/sys/class/thermal/thermal_zone*")):
+    for z in sorted(glob.glob("/sys/class/thermal/thermal_zone*"), key=natural_key):
         ztype = read_str(os.path.join(z, "type")).lower()
         tpath = os.path.join(z, "temp")
         if not os.access(tpath, os.R_OK):
@@ -124,9 +200,12 @@ def discover_thermal_sources():
             npu_paths.append(tpath)
 
     # Also check hwmon for x86_64/Apple Silicon CPU & GPU sensors when thermal_zones lack them
-    for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+    for d in sorted(glob.glob("/sys/class/hwmon/hwmon*"), key=natural_key):
         name = read_str(os.path.join(d, "name")).lower()
-        temps = [p for p in sorted(glob.glob(os.path.join(d, "temp*_input"))) if os.access(p, os.R_OK)]
+        temps = [
+            p for p in sorted(glob.glob(os.path.join(d, "temp*_input")), key=natural_key)
+            if os.access(p, os.R_OK)
+        ]
         if not temps:
             continue
         if not cpu_paths and name in ("coretemp", "k10temp", "zenpower", "fam15h_power", "cpu_thermal"):
@@ -137,36 +216,183 @@ def discover_thermal_sources():
     return cpu_paths, gpu_paths, npu_paths
 
 
-def discover_ec_hwmon(hint_dir=""):
-    candidates = [hint_dir] if hint_dir else []
-    for f in sorted(glob.glob("/sys/class/hwmon/hwmon*/fan1_input")):
-        d = os.path.dirname(f)
-        if d not in candidates:
-            candidates.append(d)
-    for d in candidates:
-        fan_p = os.path.join(d, "fan1_input")
-        if os.access(fan_p, os.R_OK):
-            temps = []
-            for tp in sorted(glob.glob(os.path.join(d, "temp*_input")))[:8]:
-                if os.access(tp, os.R_OK):
-                    temps.append(tp)
-            return fan_p, temps
-    return "", []
+def discover_fans_and_board_temps(hint_dir="", has_cpu_temp=True):
+    """Discover all readable system/GPU fan sensors and board/EC thermistors.
+
+    Prefers non-GPU EC/SuperIO hwmon adapters over GPU adapters (e.g. nct6799
+    over amdgpu on desktops), discovers all fan1..fanN inputs naturally sorted,
+    filters unconnected/calibration SuperIO channels, and appends dedicated
+    chipset/RAM sensors (prom21_xhci, pch_*, spd5118, jc42) when present.
+    """
+    hwmon_dirs = sorted(glob.glob("/sys/class/hwmon/hwmon*"), key=natural_key)
+    non_gpu_groups = []
+    gpu_groups = []
+
+    chipset_paths = []
+    ram_paths = []
+
+    for d in hwmon_dirs:
+        raw_name = sanitize_label(read_str(os.path.join(d, "name")))
+        name_lower = raw_name.lower()
+
+        # Collect dedicated chipset and RAM DIMM temperature sensors
+        t1 = os.path.join(d, "temp1_input")
+        if os.access(t1, os.R_OK):
+            if name_lower in RAM_HWMON_NAMES:
+                ram_paths.append(t1)
+            elif name_lower.startswith(CHIPSET_HWMON_PREFIXES):
+                chipset_paths.append(t1)
+
+        fan_paths = [
+            p for p in sorted(glob.glob(os.path.join(d, "fan*_input")), key=natural_key)
+            if os.access(p, os.R_OK)
+        ]
+        if not fan_paths:
+            continue
+
+        is_gpu = name_lower in GPU_HWMON_NAMES
+        entries = []
+        any_spinning = False
+        for fp in fan_paths:
+            num = extract_index(os.path.basename(fp), "fan")
+            lbl_path = fp[:-6] + "_label"
+            lbl = sanitize_label(read_str(lbl_path)) if os.access(lbl_path, os.R_OK) else ""
+            rpm = read_rpm(fp)
+            if rpm is not None and rpm > 0:
+                any_spinning = True
+            entries.append({
+                "path": fp,
+                "label": lbl,
+                "num": num,
+                "adapter": raw_name,
+                "is_gpu": is_gpu,
+                "adapter_fans": len(fan_paths),
+                "rpm": rpm,
+            })
+
+        group = {
+            "dir": d,
+            "name": raw_name,
+            "name_lower": name_lower,
+            "is_gpu": is_gpu,
+            "any_spinning": any_spinning,
+            "fans": entries,
+        }
+        if is_gpu:
+            gpu_groups.append(group)
+        else:
+            non_gpu_groups.append(group)
+
+    # Sort non-GPU groups: hinted dir (if non-GPU) first, then spinning ones first
+    def group_sort_key(g):
+        return (
+            0 if (hint_dir and g["dir"] == hint_dir) else 1,
+            0 if g["any_spinning"] else 1,
+            natural_key(g["dir"]),
+        )
+
+    non_gpu_groups.sort(key=group_sort_key)
+    gpu_groups.sort(key=lambda g: (0 if g["any_spinning"] else 1, natural_key(g["dir"])))
+
+    primary = non_gpu_groups[0] if non_gpu_groups else (gpu_groups[0] if gpu_groups else None)
+    hwmon_dir = primary["dir"] if primary else ""
+    adapter_name = primary["name"] if primary else ""
+    adapter_lower = primary["name_lower"] if primary else ""
+    adapter_is_ec = is_ec_adapter(adapter_lower) if primary else False
+
+    fans = []
+    for grp in non_gpu_groups + gpu_groups:
+        for f in grp["fans"]:
+            if len(fans) >= MAX_FANS:
+                break
+            fans.append(f)
+
+    # Board / EC temperatures
+    board_temps = []
+    dedicated_temps = []
+    # hp_omnibook_ec already reports RAM/Board SoC/VRM/Chassis directly
+    if adapter_lower != "hp_omnibook_ec":
+        if chipset_paths:
+            dedicated_temps.append({
+                "path": chipset_paths[0],
+                "paths": chipset_paths[:4],
+                "label": "",
+                "kind": "chipset",
+            })
+        if ram_paths:
+            dedicated_temps.append({
+                "path": ram_paths[0],
+                "paths": ram_paths[:8],
+                "label": "",
+                "kind": "ram",
+            })
+
+    # Include thermistors from the primary non-GPU EC/SuperIO hwmon (never dump
+    # GPU edge/junction/mem into Board Thermals since GPU already has its own row).
+    primary_temps = []
+    if primary and not primary["is_gpu"]:
+        superio = is_superio(adapter_lower)
+        temp_inputs = [
+            p for p in sorted(glob.glob(os.path.join(primary["dir"], "temp*_input")), key=natural_key)
+            if os.access(p, os.R_OK)
+        ]
+        for tp in temp_inputs:
+            lbl_path = tp[:-6] + "_label"
+            lbl = sanitize_label(read_str(lbl_path)) if os.access(lbl_path, os.R_OK) else ""
+            lbl_lower = lbl.lower()
+            val = read_temp_c(tp)
+
+            if superio:
+                # Filter disabled/unconnected SuperIO channels and calibration offsets
+                if val is None or val <= 0.0:
+                    continue
+                if "calibration" in lbl_lower:
+                    continue
+                if lbl_lower.startswith("auxtin") and (val < 15.0 or val > 115.0):
+                    continue
+                if has_cpu_temp and (lbl_lower.startswith("tsi") or lbl_lower.startswith("peci")):
+                    continue
+
+            primary_temps.append({
+                "path": tp,
+                "paths": [tp],
+                "label": lbl,
+                "kind": "ec",
+            })
+
+    # Combine so dedicated board sensors (Chipset/RAM) are never crowded out by
+    # many AUXTIN channels, while keeping primary core sensors (SYSTIN/CPUTIN) first.
+    if primary and is_superio(adapter_lower) and dedicated_temps:
+        core_primary = []
+        aux_primary = []
+        for entry in primary_temps:
+            if entry["label"].lower().startswith("auxtin"):
+                aux_primary.append(entry)
+            else:
+                core_primary.append(entry)
+        combined = core_primary + dedicated_temps + aux_primary
+    else:
+        combined = primary_temps + dedicated_temps
+
+    board_temps = combined[:MAX_BOARD_TEMPS]
+
+    return hwmon_dir, adapter_name, adapter_is_ec, fans, board_temps
 
 
 def discover_gpu_busy_sysfs():
-    for p in sorted(glob.glob("/sys/class/drm/card*/device/gpu_busy_percent")):
+    for p in sorted(glob.glob("/sys/class/drm/card*/device/gpu_busy_percent"), key=natural_key):
         if os.access(p, os.R_OK):
             return p
     return ""
 
 
 def discover_block_stats():
+    paths = []
     for pattern in ("/sys/block/nvme*/stat", "/sys/block/sd*/stat", "/sys/block/mmcblk*/stat"):
-        paths = [p for p in sorted(glob.glob(pattern)) if os.access(p, os.R_OK)]
-        if paths:
-            return paths
-    return []
+        for p in sorted(glob.glob(pattern), key=natural_key):
+            if os.access(p, os.R_OK):
+                paths.append(p)
+    return paths
 
 
 def discover_wifi_net():
@@ -180,29 +406,45 @@ def discover_wifi_net():
     return "", "", ""
 
 
+def discover_eth_net():
+    ifaces = []
+    for d in sorted(glob.glob("/sys/class/net/*")):
+        if not os.path.exists(os.path.join(d, "device")):
+            continue
+        if os.path.isdir(os.path.join(d, "wireless")):
+            continue
+        if read_int(os.path.join(d, "type")) != 1:
+            continue
+        rx = os.path.join(d, "statistics", "rx_bytes")
+        tx = os.path.join(d, "statistics", "tx_bytes")
+        state = os.path.join(d, "operstate")
+        if os.access(rx, os.R_OK) and os.access(tx, os.R_OK):
+            ifaces.append((rx, tx, state))
+    return ifaces
+
+
 def discover_system_hwmon():
-    ssd_temp = ""
-    wifi_temp = ""
+    ssd_temps = []
+    wifi_temps = []
+    eth_temps = []
     bat_temp = ""
     bat_power = ""
     bat_psy = ""
 
-    for d in sorted(glob.glob("/sys/class/hwmon/hwmon*")):
+    for d in sorted(glob.glob("/sys/class/hwmon/hwmon*"), key=natural_key):
         name = read_str(os.path.join(d, "name")).lower()
         t1 = os.path.join(d, "temp1_input")
         p1 = os.path.join(d, "power1_input")
-        if not ssd_temp and name in ("nvme", "drivetemp") and os.access(t1, os.R_OK):
-            ssd_temp = t1
-        elif not wifi_temp and (
-            name.startswith("ath11k")
-            or name.startswith("ath12k")
-            or name.startswith("iwlwifi")
-            or name.startswith("mt79")
-            or name.startswith("rtw")
-            or "wifi" in name
-        ) and os.access(t1, os.R_OK):
-            wifi_temp = t1
-        elif "batt" in name or name.startswith("bat"):
+        if name in ("nvme", "drivetemp") and os.access(t1, os.R_OK):
+            ssd_temps.append(t1)
+        elif (name.startswith(WIFI_HWMON_PREFIXES) or "wifi" in name) and os.access(t1, os.R_OK):
+            wifi_temps.append(t1)
+        elif name.startswith(ETH_HWMON_PREFIXES) and os.access(t1, os.R_OK):
+            eth_temps.append(t1)
+        elif ("batt" in name or name.startswith("bat")) and not name.startswith("hidpp"):
+            dev_scope = read_str(os.path.join(d, "device", "scope")).lower()
+            if dev_scope == "device":
+                continue
             if not bat_temp and os.access(t1, os.R_OK):
                 bat_temp = t1
             if not bat_power and os.access(p1, os.R_OK):
@@ -218,7 +460,7 @@ def discover_system_hwmon():
         bat_psy = d
         break
 
-    return ssd_temp, wifi_temp, bat_temp, bat_power, bat_psy
+    return ssd_temps, wifi_temps, eth_temps, bat_temp, bat_power, bat_psy
 
 
 def read_battery_fallback(bat_psy, bat_temp_path, bat_power_path):
@@ -264,7 +506,7 @@ def read_ssd_bytes(stat_paths):
     return total_sectors * 512 if found else None
 
 
-def read_wifi_bytes(rx_path, tx_path):
+def read_net_bytes(rx_path, tx_path):
     if not rx_path or not tx_path:
         return None
     rx = read_int(rx_path)
@@ -272,6 +514,19 @@ def read_wifi_bytes(rx_path, tx_path):
     if rx is None or tx is None:
         return None
     return rx + tx
+
+
+def read_eth_bytes(eth_ifaces):
+    if not eth_ifaces:
+        return None
+    total = 0
+    found = False
+    for rx_path, tx_path, _ in eth_ifaces:
+        b = read_net_bytes(rx_path, tx_path)
+        if b is not None:
+            total += b
+            found = True
+    return total if found else None
 
 
 def max_zone_temp(paths):
@@ -449,18 +704,65 @@ def start_hexstat_reader():
     return proc, t
 
 
+def run_discover(hint_dir=""):
+    cpu_zones, _, _ = discover_thermal_sources()
+    hwmon_dir, adapter_name, adapter_is_ec, fans, board_temps = discover_fans_and_board_temps(
+        hint_dir=hint_dir,
+        has_cpu_temp=bool(cpu_zones),
+    )
+    payload = {
+        "hwmon_dir": hwmon_dir,
+        "adapter_name": adapter_name,
+        "adapter_is_ec": adapter_is_ec,
+        "fans": [
+            {
+                "path": f["path"],
+                "label": f["label"],
+                "num": f["num"],
+                "is_gpu": f["is_gpu"],
+                "adapter_fans": f["adapter_fans"],
+                "rpm": f["rpm"],
+            }
+            for f in fans
+        ],
+        "temps": [
+            {
+                "path": t["path"],
+                "label": t["label"],
+                "kind": t["kind"],
+            }
+            for t in board_temps
+        ],
+        "cpu_temp_path": cpu_zones[0] if cpu_zones else "",
+    }
+    sys.stdout.write(json.dumps(payload, separators=(",", ":")) + "\n")
+    sys.stdout.flush()
+
+
 def main():
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
 
-    hint_dir = sys.argv[1] if len(sys.argv) > 1 else ""
+    args = sys.argv[1:]
+    if "--discover" in args:
+        hint = next((a for a in args if not a.startswith("-")), "")
+        run_discover(hint)
+        return
+
+    hint_dir = args[0] if args else ""
     uid = os.getuid()
     cpu_zones, gpu_zones, npu_zones = discover_thermal_sources()
-    fan_path, ec_temp_paths = discover_ec_hwmon(hint_dir)
+    _, _, _, fans, board_temps = discover_fans_and_board_temps(
+        hint_dir=hint_dir,
+        has_cpu_temp=bool(cpu_zones),
+    )
     gpu_busy_sysfs = discover_gpu_busy_sysfs()
-    ssd_temp_path, wifi_temp_path, bat_temp_path, bat_power_path, bat_psy = discover_system_hwmon()
+    ssd_temp_paths, wifi_temp_paths, eth_temp_paths, bat_temp_path, bat_power_path, bat_psy = (
+        discover_system_hwmon()
+    )
     ssd_stat_paths = discover_block_stats()
     wifi_rx_path, wifi_tx_path, wifi_state_path = discover_wifi_net()
+    eth_ifaces = discover_eth_net()
 
     helper_proc, helper_thread = start_hexstat_reader()
 
@@ -468,7 +770,8 @@ def main():
         prev_cpu = read_cpu_times()
         prev_gpu = {} if gpu_busy_sysfs else scan_drm_gpu_clients(uid)
         prev_ssd = read_ssd_bytes(ssd_stat_paths)
-        prev_wifi = read_wifi_bytes(wifi_rx_path, wifi_tx_path)
+        prev_wifi = read_net_bytes(wifi_rx_path, wifi_tx_path)
+        prev_eth = read_eth_bytes(eth_ifaces)
         prev_t = time.monotonic_ns()
 
         first_sleep = 0.35
@@ -509,7 +812,7 @@ def main():
                     gpu_pct = round(max(0.0, min(100.0, delta_ns * 100.0 / elapsed_ns)), 1)
                 prev_gpu = cur_gpu
 
-            # SSD throughput (bytes/sec)
+            # SSD throughput (bytes/sec across all physical disks)
             cur_ssd = read_ssd_bytes(ssd_stat_paths)
             ssd_bps = None
             if elapsed_ns > 0 and prev_ssd is not None and cur_ssd is not None and cur_ssd >= prev_ssd:
@@ -517,12 +820,20 @@ def main():
             prev_ssd = cur_ssd
 
             # Wi-Fi throughput (bytes/sec)
-            cur_wifi = read_wifi_bytes(wifi_rx_path, wifi_tx_path)
+            cur_wifi = read_net_bytes(wifi_rx_path, wifi_tx_path)
             wifi_bps = None
             wifi_up = read_str(wifi_state_path).lower() == "up" if wifi_state_path else False
             if elapsed_ns > 0 and prev_wifi is not None and cur_wifi is not None and cur_wifi >= prev_wifi:
                 wifi_bps = round((cur_wifi - prev_wifi) * 1e9 / elapsed_ns)
             prev_wifi = cur_wifi
+
+            # Wired Ethernet throughput (bytes/sec)
+            cur_eth = read_eth_bytes(eth_ifaces)
+            eth_bps = None
+            eth_up = any(read_str(st).lower() == "up" for _, _, st in eth_ifaces)
+            if elapsed_ns > 0 and prev_eth is not None and cur_eth is not None and cur_eth >= prev_eth:
+                eth_bps = round((cur_eth - prev_eth) * 1e9 / elapsed_ns)
+            prev_eth = cur_eth
 
             prev_t = now_t
 
@@ -537,14 +848,13 @@ def main():
                 if npu_temp is None and npu_state["temp"] is not None:
                     npu_temp = npu_state["temp"]
 
-            # Fan + EC thermistors
-            rpm = read_int(fan_path) if fan_path else None
-            if rpm is not None and not (0 <= rpm <= 25000):
-                rpm = None
+            # Fans (per-fan RPMs + peak RPM)
+            fan_rpms = [read_rpm(f["path"]) for f in fans]
+            valid_rpms = [r for r in fan_rpms if r is not None]
+            rpm = max(valid_rpms) if valid_rpms else None
 
-            ec_temps = []
-            for tp in ec_temp_paths:
-                ec_temps.append(read_temp_c(tp))
+            # Board / EC thermistors
+            ec_temps = [max_zone_temp(t["paths"]) for t in board_temps]
 
             payload = {
                 "cpu_pct": cpu_pct,
@@ -553,14 +863,18 @@ def main():
                 "gpu_temp": gpu_temp,
                 "npu_pct": npu_pct,
                 "npu_temp": npu_temp,
-                "ssd_temp": read_temp_c(ssd_temp_path),
+                "ssd_temp": max_zone_temp(ssd_temp_paths),
                 "ssd_bps": ssd_bps,
-                "wifi_temp": read_temp_c(wifi_temp_path),
+                "wifi_temp": max_zone_temp(wifi_temp_paths),
                 "wifi_bps": wifi_bps,
                 "wifi_up": wifi_up,
+                "eth_temp": max_zone_temp(eth_temp_paths),
+                "eth_bps": eth_bps,
+                "eth_up": eth_up,
                 "bat_temp": bat_temp,
                 "bat_power_w": bat_power_w,
                 "rpm": rpm,
+                "fan_rpms": fan_rpms,
                 "ec_temps": ec_temps,
             }
             try:

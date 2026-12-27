@@ -13,8 +13,13 @@ BarWidget {
   property bool sensorFound: false
   property string hwmonPath: ""
   property string adapterName: ""
+  property bool adapterIsEc: true
+  property string cpuTempPath: ""
   property int rpm: 0
-  property var tempMeta: []      // [{ path, label }]
+  property var fanMeta: []       // [{ path, label, num, is_gpu, adapter_fans }]
+  property var fanValues: ({})   // { idx: rpmNumber }
+  property var fanEverSpun: ({}) // { idx: true }
+  property var tempMeta: []      // [{ path, label, kind }]
   property var tempValues: ({})  // { idx: celsiusNumber }
   property bool popupOpen: false
 
@@ -27,6 +32,9 @@ BarWidget {
   property real npuTempC: -999
   property real ssdTempC: -999
   property real ssdBps: -1
+  property real ethTempC: -999
+  property real ethBps: -1
+  property bool ethUp: false
   property real wifiTempC: -999
   property real wifiBps: -1
   property bool wifiUp: true
@@ -44,9 +52,34 @@ BarWidget {
   readonly property bool warnSpeed: sensorFound && rpm >= warnRpm && rpm < highRpm
   readonly property real speedRatio: sensorFound ? Math.max(0, Math.min(1, rpm / maxRpm)) : 0
 
+  readonly property var visibleFans: {
+    var out = []
+    for (var i = 0; i < fanMeta.length; i++) {
+      var f = fanMeta[i]
+      if (!f) continue
+      var v = fanValues[i]
+      var hasVal = typeof v === "number" && isFinite(v)
+      var r = hasVal ? Math.round(v) : 0
+      var spun = !!fanEverSpun[i] || r > 0
+      var adapterFans = Number(f.adapter_fans) || 1
+      if (f.is_gpu || adapterFans <= 2 || spun) {
+        out.push({
+          index: i,
+          meta: f,
+          rpm: r,
+          hasVal: hasVal
+        })
+      }
+    }
+    return out
+  }
+  readonly property bool showFanList: sensorFound && visibleFans.length > 1
+
   readonly property bool hasNpu: npuPct >= 0 || npuTempC > -100
   readonly property bool hasGpu: gpuPct >= 0 || gpuTempC > -100
-  readonly property bool hasSystemSensors: ssdTempC > -100 || ssdBps >= 0 || wifiTempC > -100 || wifiBps >= 0 || batTempC > -100 || batPowerW > -900
+  readonly property bool showEthRow: ethUp
+  readonly property bool showWifiRow: (wifiTempC > -100 || wifiBps >= 0) && (wifiUp || !ethUp)
+  readonly property bool hasSystemSensors: ssdTempC > -100 || ssdBps >= 0 || showEthRow || showWifiRow || batTempC > -100 || batPowerW > -900
 
   readonly property string telemetryScript: {
     var url = String(Qt.resolvedUrl("telemetry.py"))
@@ -131,6 +164,105 @@ BarWidget {
     return strings.t("rate.kb").arg(Commons.I18n.formatNumber(Math.round(bps / 1000), 0))
   }
 
+  function fanDisplayName(meta) {
+    if (!meta) return ""
+    var lbl = sanitizeText(meta.label, "")
+    if (lbl) return lbl
+    var num = Number(meta.num) || 1
+    if (meta.is_gpu) {
+      return (Number(meta.adapter_fans) || 1) > 1
+        ? strings.t("fan.gpuNum").arg(Commons.I18n.formatNumber(num))
+        : strings.t("fan.gpu")
+    }
+    return strings.t("fan.num").arg(Commons.I18n.formatNumber(num))
+  }
+
+  function recomputePeakRpm(valuesMap) {
+    var peak = 0
+    var found = false
+    for (var i = 0; i < root.fanMeta.length; i++) {
+      var v = valuesMap[i]
+      if (typeof v === "number" && isFinite(v)) {
+        found = true
+        if (v > peak) peak = v
+      }
+    }
+    if (found) root.rpm = Math.round(peak)
+  }
+
+  function recordFanRpm(idx, rpmVal) {
+    var nextVals = {}
+    for (var k in root.fanValues) nextVals[k] = root.fanValues[k]
+    nextVals[idx] = rpmVal
+    root.fanValues = nextVals
+
+    if (rpmVal > 0 && !root.fanEverSpun[idx]) {
+      var nextSpun = {}
+      for (var s in root.fanEverSpun) nextSpun[s] = root.fanEverSpun[s]
+      nextSpun[idx] = true
+      root.fanEverSpun = nextSpun
+    }
+    recomputePeakRpm(nextVals)
+  }
+
+  function applyDiscoverOutput(raw) {
+    if (!root.autoRefresh || !raw || raw.length > 32768) return
+    try {
+      var obj = JSON.parse(String(raw).trim())
+      if (!obj || typeof obj !== "object") return
+
+      var fans = []
+      var initFanVals = {}
+      var initSpun = {}
+      if (Array.isArray(obj.fans)) {
+        for (var i = 0; i < obj.fans.length && i < 12; i++) {
+          var f = obj.fans[i]
+          if (!f || typeof f !== "object" || !f.path) continue
+          var idx = fans.length
+          fans.push({
+            path: String(f.path).trim(),
+            label: sanitizeText(f.label, ""),
+            num: safeBound(f.num, 1, 64, idx + 1),
+            is_gpu: f.is_gpu === true,
+            adapter_fans: safeBound(f.adapter_fans, 1, 64, 1)
+          })
+          var r = safeBound(f.rpm, 0, 25000, -1)
+          if (r >= 0) {
+            initFanVals[idx] = Math.round(r)
+            if (r > 0) initSpun[idx] = true
+          }
+        }
+      }
+
+      var temps = []
+      if (Array.isArray(obj.temps)) {
+        for (var j = 0; j < obj.temps.length && j < 8; j++) {
+          var t = obj.temps[j]
+          if (!t || typeof t !== "object" || !t.path) continue
+          temps.push({
+            path: String(t.path).trim(),
+            label: sanitizeText(t.label, ""),
+            kind: sanitizeText(t.kind, "ec")
+          })
+        }
+      }
+
+      root.hwmonPath = obj.hwmon_dir ? String(obj.hwmon_dir).trim() : ""
+      root.adapterName = sanitizeText(obj.adapter_name, "")
+      root.adapterIsEc = obj.adapter_is_ec !== false
+      root.cpuTempPath = obj.cpu_temp_path ? String(obj.cpu_temp_path).trim() : ""
+      root.fanMeta = fans
+      root.fanValues = initFanVals
+      root.fanEverSpun = initSpun
+      root.tempMeta = temps
+      root.sensorFound = fans.length > 0
+      recomputePeakRpm(initFanVals)
+      Qt.callLater(root.refreshAll)
+    } catch (e) {
+      // Ignore malformed discovery payload
+    }
+  }
+
   function applyTelemetryLine(line) {
     if (!root.autoRefresh || !line || line.length > 4096) return
     try {
@@ -145,11 +277,36 @@ BarWidget {
       root.npuTempC = safeBound(obj.npu_temp, -40, 150, -999)
       root.ssdTempC = safeBound(obj.ssd_temp, -40, 150, -999)
       root.ssdBps = safeBound(obj.ssd_bps, 0, 100000000000, -1)
+      root.ethTempC = safeBound(obj.eth_temp, -40, 150, -999)
+      root.ethBps = safeBound(obj.eth_bps, 0, 100000000000, -1)
+      root.ethUp = obj.eth_up === true
       root.wifiTempC = safeBound(obj.wifi_temp, -40, 150, -999)
       root.wifiBps = safeBound(obj.wifi_bps, 0, 100000000000, -1)
       root.wifiUp = obj.wifi_up !== false
       root.batTempC = safeBound(obj.bat_temp, -40, 150, -999)
       root.batPowerW = safeBound(obj.bat_power_w, -250, 250, -999)
+
+      if (Array.isArray(obj.fan_rpms) && obj.fan_rpms.length > 0) {
+        var nextFans = {}
+        for (var fk in root.fanValues) nextFans[fk] = root.fanValues[fk]
+        var nextSpun = null
+        for (var fi = 0; fi < obj.fan_rpms.length && fi < 12; fi++) {
+          var fr = safeBound(obj.fan_rpms[fi], 0, 25000, -1)
+          if (fr >= 0) {
+            var rounded = Math.round(fr)
+            nextFans[fi] = rounded
+            if (rounded > 0 && !root.fanEverSpun[fi]) {
+              if (!nextSpun) {
+                nextSpun = {}
+                for (var sk in root.fanEverSpun) nextSpun[sk] = root.fanEverSpun[sk]
+              }
+              nextSpun[fi] = true
+            }
+          }
+        }
+        root.fanValues = nextFans
+        if (nextSpun) root.fanEverSpun = nextSpun
+      }
 
       if (obj.rpm !== null && obj.rpm !== undefined) {
         var r = safeBound(obj.rpm, 0, 25000, -1)
@@ -170,13 +327,17 @@ BarWidget {
     }
   }
 
-  function refreshFan() {
-    if (!root.autoRefresh || root.hwmonPath === "") return
-    fanFile.reload()
+  function refreshFans() {
+    if (!root.autoRefresh) return
+    for (var i = 0; i < fanReaders.count; i++) {
+      var reader = fanReaders.objectAt(i)
+      if (reader) reader.reload()
+    }
   }
 
   function refreshTemps() {
-    if (!root.autoRefresh || root.hwmonPath === "") return
+    if (!root.autoRefresh) return
+    if (root.cpuTempPath !== "") cpuTempFile.reload()
     for (var i = 0; i < tempReaders.count; i++) {
       var reader = tempReaders.objectAt(i)
       if (reader) reader.reload()
@@ -184,12 +345,20 @@ BarWidget {
   }
 
   function refreshAll() {
-    refreshFan()
+    refreshFans()
     refreshTemps()
   }
 
   onPopupOpenChanged: {
-    if (popupOpen) refreshAll()
+    if (popupOpen) {
+      refreshAll()
+    } else if (root.autoRefresh) {
+      // Drop popup-only processor temps so the idle bar tooltip doesn't stay
+      // pinned to a stale peak after closing the card.
+      root.gpuTempC = -999
+      root.npuTempC = -999
+      refreshAll()
+    }
   }
 
   Component.onCompleted: {
@@ -206,60 +375,15 @@ BarWidget {
   Process {
     id: discoverProc
     running: false
-    command: [
-      "sh", "-c",
-      "for f in /sys/class/hwmon/hwmon*/fan1_input; do " +
-      "[ -r \"$f\" ] || continue; " +
-      "d=$(dirname \"$f\"); " +
-      "n=$(cat \"$d/name\" 2>/dev/null || true); " +
-      "printf 'DIR\\t%s\\nNAME\\t%s\\n' \"$d\" \"$n\"; " +
-      "c=0; " +
-      "for t in \"$d\"/temp*_input; do " +
-      "[ -r \"$t\" ] || continue; " +
-      "lbl_file=\"${t%_input}_label\"; " +
-      "lbl=$(cat \"$lbl_file\" 2>/dev/null || true); " +
-      "printf 'TEMP\\t%s\\t%s\\n' \"$t\" \"$lbl\"; " +
-      "c=$((c + 1)); [ \"$c\" -ge 8 ] && break; " +
-      "done; " +
-      "exit 0; " +
-      "done"
-    ]
+    command: ["python3", root.telemetryScript, "--discover"]
     stdout: StdioCollector {
       waitForEnd: true
-      onStreamFinished: {
-        if (!root.autoRefresh) return
-        var lines = String(text || "").split("\n")
-        var dir = ""
-        var name = ""
-        var temps = []
-        for (var i = 0; i < lines.length; i++) {
-          var line = lines[i]
-          if (!line) continue
-          var parts = line.split("\t")
-          if (parts[0] === "DIR" && parts[1]) {
-            dir = parts[1].trim()
-          } else if (parts[0] === "NAME") {
-            name = root.sanitizeText(parts[1], "")
-          } else if (parts[0] === "TEMP" && parts[1]) {
-            temps.push({
-              path: parts[1].trim(),
-              label: root.sanitizeText(parts[2], "")
-            })
-          }
-        }
-        if (dir !== "") {
-          root.hwmonPath = dir
-          root.adapterName = name
-          root.tempMeta = temps
-          root.sensorFound = true
-          Qt.callLater(root.refreshAll)
-        }
-      }
+      onStreamFinished: root.applyDiscoverOutput(text)
     }
   }
 
-  // Runs ONLY while the popup card is open — streams CPU/GPU/NPU/SSD/Wi-Fi/
-  // battery/fan/EC telemetry once per second and exits cleanly on close.
+  // Runs ONLY while the popup card is open — streams CPU/GPU/NPU/SSD/network/
+  // battery/fans/board telemetry once per second and exits cleanly on close.
   Process {
     id: telemetryProc
     running: root.popupOpen && root.autoRefresh
@@ -272,12 +396,28 @@ BarWidget {
   }
 
   FileView {
-    id: fanFile
-    path: root.hwmonPath !== "" ? (root.hwmonPath + "/fan1_input") : ""
+    id: cpuTempFile
+    path: root.cpuTempPath
     printErrors: false
     onLoaded: {
-      if (!root.autoRefresh) return
-      root.rpm = root.parseRpm(fanFile.text())
+      if (!root.autoRefresh || root.popupOpen) return
+      var val = root.parseMilliC(cpuTempFile.text())
+      if (val !== null) root.cpuTempC = val
+    }
+  }
+
+  Instantiator {
+    id: fanReaders
+    model: root.fanMeta.length
+    delegate: FileView {
+      id: fanFile
+      required property int index
+      path: root.fanMeta[index] ? root.fanMeta[index].path : ""
+      printErrors: false
+      onLoaded: {
+        if (!root.autoRefresh || root.popupOpen) return
+        root.recordFanRpm(index, root.parseRpm(fanFile.text()))
+      }
     }
   }
 
@@ -290,7 +430,7 @@ BarWidget {
       path: root.tempMeta[index] ? root.tempMeta[index].path : ""
       printErrors: false
       onLoaded: {
-        if (!root.autoRefresh) return
+        if (!root.autoRefresh || root.popupOpen) return
         var val = root.parseMilliC(tempFile.text())
         if (val !== null) {
           var next = {}
@@ -302,20 +442,19 @@ BarWidget {
     }
   }
 
-  // When the popup is closed, only read fan1_input via FileView (zero spawns).
-  // When open, telemetryProc drives updates every 1s.
+  // When the popup is closed, only read sysfs files via in-process FileView
+  // (zero subprocess spawns). When open, telemetryProc drives updates every 1s.
   Timer {
     id: pollTimer
     interval: 3000
     repeat: true
     running: root.autoRefresh
       && !root.popupOpen
-      && root.sensorFound
-      && root.hwmonPath !== ""
+      && (root.fanMeta.length > 0 || root.cpuTempPath !== "" || root.tempMeta.length > 0)
       && root.visible
       && !root.underFullscreen
       && (!root.bar || (!root.bar.barHidden && !root.bar.sessionLocked))
-    onTriggered: root.refreshFan()
+    onTriggered: root.refreshAll()
   }
 
   WidgetButton {
@@ -350,7 +489,7 @@ BarWidget {
       width: parent.width
       spacing: Style.spacing.lg
 
-      // Header: Fan title on left, live RPM / Silent / Passive on right
+      // Header: Fan(s) / Thermals title on left, peak RPM / Silent / Passive on right
       Item {
         width: parent.width
         height: Math.max(headerLeft.implicitHeight, headerValue.implicitHeight)
@@ -374,7 +513,8 @@ BarWidget {
           Text {
             textFormat: Text.PlainText
             anchors.verticalCenter: parent.verticalCenter
-            text: root.sensorFound ? strings.t("title") : strings.t("titleNoFan")
+            text: !root.sensorFound ? strings.t("titleNoFan")
+              : (root.showFanList ? strings.t("titlePlural") : strings.t("title"))
             color: Commons.Color.popups.text
             font.family: Style.font.family
             font.pixelSize: Style.font.subtitle
@@ -418,6 +558,57 @@ BarWidget {
               duration: Style.duration(180)
               easing.type: Easing.Bezier
               easing.bezierCurve: Style.easeOut
+            }
+          }
+        }
+      }
+
+      // Individual fans list (shown only on multi-fan systems)
+      Column {
+        id: fansCol
+        width: parent.width
+        spacing: Style.spacing.xs
+        visible: root.showFanList
+
+        Repeater {
+          model: root.visibleFans
+          delegate: Item {
+            required property var modelData
+            readonly property int fanRpm: modelData.rpm
+            readonly property bool fanSpinning: modelData.hasVal && fanRpm > 0
+            readonly property bool fanHot: fanSpinning && fanRpm >= root.highRpm
+            readonly property bool fanWarm: fanSpinning && fanRpm >= root.warnRpm && fanRpm < root.highRpm
+
+            width: fansCol.width
+            height: Math.max(fanName.implicitHeight, fanSpeed.implicitHeight) + Style.spacing.xxs
+
+            Text {
+              id: fanName
+              textFormat: Text.PlainText
+              anchors.left: parent.left
+              anchors.right: fanSpeed.left
+              anchors.rightMargin: Style.spacing.md
+              anchors.verticalCenter: parent.verticalCenter
+              elide: Text.ElideRight
+              text: root.fanDisplayName(modelData.meta)
+              color: Util.alpha(Commons.Color.popups.text, 0.85)
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+            }
+
+            Text {
+              id: fanSpeed
+              textFormat: Text.PlainText
+              anchors.right: parent.right
+              anchors.verticalCenter: parent.verticalCenter
+              text: !modelData.hasVal ? "—"
+                : (fanSpinning ? strings.t("rpm").arg(Commons.I18n.formatNumber(fanRpm)) : strings.t("silent"))
+              color: fanHot ? Commons.Color.urgent
+                : (fanWarm ? Commons.Color.warning
+                : (fanSpinning ? Commons.Color.popups.text : Util.alpha(Commons.Color.popups.text, 0.5)))
+              font.family: Style.font.family
+              font.pixelSize: Style.font.bodySmall
+              font.bold: fanHot || fanWarm
             }
           }
         }
@@ -554,7 +745,7 @@ BarWidget {
         visible: root.hasSystemSensors
       }
 
-      // System sensors: SSD, Wi-Fi, Battery
+      // System sensors: SSD, Ethernet, Wi-Fi, Battery
       Column {
         id: systemCol
         width: parent.width
@@ -625,11 +816,66 @@ BarWidget {
           }
         }
 
-        // Wi-Fi
+        // Wired Ethernet (shown when a physical wired NIC link is up)
+        Item {
+          width: systemCol.width
+          height: visible ? Math.max(ethLabel.implicitHeight, ethRate.implicitHeight, ethTemp.implicitHeight) + Style.spacing.xxs : 0
+          visible: root.showEthRow
+          readonly property bool hasTemp: root.ethTempC > -100
+          readonly property bool hasRate: root.ethBps >= 0
+          readonly property bool busy: root.ethBps >= 5000000
+          readonly property bool active: root.ethBps >= 1000
+          readonly property bool isHot: hasTemp && root.ethTempC >= 85
+          readonly property bool isWarm: hasTemp && root.ethTempC >= 70 && root.ethTempC < 85
+
+          Text {
+            id: ethLabel
+            textFormat: Text.PlainText
+            anchors.left: parent.left
+            anchors.verticalCenter: parent.verticalCenter
+            text: strings.t("ethernet")
+            color: Util.alpha(Commons.Color.popups.text, 0.85)
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+          }
+
+          Text {
+            id: ethRate
+            textFormat: Text.PlainText
+            visible: parent.hasRate
+            anchors.right: ethTemp.left
+            anchors.rightMargin: Style.space(14)
+            anchors.verticalCenter: parent.verticalCenter
+            text: root.formatRate(root.ethBps)
+            color: parent.busy ? Commons.Color.accent
+              : Util.alpha(Commons.Color.popups.text, parent.active ? 0.8 : 0.5)
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+          }
+
+          Text {
+            id: ethTemp
+            textFormat: Text.PlainText
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            width: Style.space(58)
+            horizontalAlignment: Text.AlignRight
+            text: parent.hasTemp
+              ? strings.t("tempC").arg(Commons.I18n.formatNumber(root.ethTempC, 1))
+              : "—"
+            color: parent.isHot ? Commons.Color.urgent
+              : (parent.isWarm ? Commons.Color.warning : Commons.Color.popups.text)
+            font.family: Style.font.family
+            font.pixelSize: Style.font.bodySmall
+            font.bold: parent.isHot || parent.isWarm
+          }
+        }
+
+        // Wi-Fi (hidden when inactive and wired Ethernet is up)
         Item {
           width: systemCol.width
           height: visible ? Math.max(wifiLabel.implicitHeight, wifiRate.implicitHeight, wifiTemp.implicitHeight) + Style.spacing.xxs : 0
-          visible: root.wifiTempC > -100 || root.wifiBps >= 0
+          visible: root.showWifiRow
           readonly property bool hasTemp: root.wifiTempC > -100
           readonly property bool hasRate: root.wifiBps >= 0
           readonly property bool busy: root.wifiUp && root.wifiBps >= 5000000
@@ -742,7 +988,7 @@ BarWidget {
         visible: root.tempMeta.length > 0
       }
 
-      // EC Thermals section
+      // EC / Board Thermals section
       Column {
         id: thermalsCol
         width: parent.width
@@ -751,7 +997,7 @@ BarWidget {
 
         Text {
           textFormat: Text.PlainText
-          text: strings.t("thermals")
+          text: root.adapterIsEc ? strings.t("thermals") : strings.t("thermals.board")
           color: Util.alpha(Commons.Color.popups.text, 0.6)
           font.family: Style.font.family
           font.pixelSize: Style.font.caption
@@ -765,9 +1011,10 @@ BarWidget {
             readonly property var entry: root.tempMeta[index]
             readonly property var tempVal: root.tempValues[index]
             readonly property bool hasVal: typeof tempVal === "number" && isFinite(tempVal)
-            readonly property bool isHpEc: root.adapterName === "hp_omnibook_ec" && index >= 0 && index < 4
-            readonly property real warnThresh: isHpEc && index === 3 ? 45 : 65
-            readonly property real hotThresh: isHpEc && index === 3 ? 55 : 80
+            readonly property string kind: entry && entry.kind ? String(entry.kind) : "ec"
+            readonly property bool isHpEc: root.adapterName === "hp_omnibook_ec" && kind === "ec" && index >= 0 && index < 4
+            readonly property real warnThresh: isHpEc && index === 3 ? 45 : (kind === "ram" ? 55 : 65)
+            readonly property real hotThresh: isHpEc && index === 3 ? 55 : (kind === "ram" ? 70 : 80)
             readonly property bool isHot: hasVal && tempVal >= hotThresh
             readonly property bool isWarm: hasVal && tempVal >= warnThresh && tempVal < hotThresh
 
@@ -782,9 +1029,10 @@ BarWidget {
               anchors.rightMargin: Style.spacing.md
               anchors.verticalCenter: parent.verticalCenter
               elide: Text.ElideRight
-              text: isHpEc
-                ? strings.t("ec.hp." + index)
-                : (entry && entry.label ? entry.label : strings.t("thermistor").arg(Commons.I18n.formatNumber(index + 1)))
+              text: kind === "chipset" ? strings.t("board.chipset")
+                : (kind === "ram" ? strings.t("board.ram")
+                : (isHpEc ? strings.t("ec.hp." + index)
+                : (entry && entry.label ? entry.label : strings.t("thermistor").arg(Commons.I18n.formatNumber(index + 1)))))
               color: Util.alpha(Commons.Color.popups.text, 0.85)
               font.family: Style.font.family
               font.pixelSize: Style.font.bodySmall
