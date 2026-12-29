@@ -2,9 +2,7 @@
 
 An [Omarchy](https://omarchy.org/) shell bar plugin showing live system fan speed in the bar with a themed popup card for CPU, GPU, NPU, SSD, network, battery, and board/EC thermals.
 
-![Bar indicator](assets/bar-spinning.png)
-
-![Popup card](assets/popup.png)
+![Fan & Thermals preview](preview.png)
 
 ## Features
 

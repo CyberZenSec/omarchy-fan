@@ -4,6 +4,7 @@
   "name": "Fan & Thermals",
   "version": "1.1.0",
   "author": "CyberZenSec",
+  "license": "MIT",
   "description": "Bar widget showing system fan speed with a live popup for CPU, GPU, NPU, SSD, network, battery, and board/EC thermals",
   "kinds": ["bar-widget"],
   "entryPoints": { "barWidget": "BarWidget.qml" },
