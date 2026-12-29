@@ -43,6 +43,7 @@ BarWidget {
 
   readonly property bool hideWhenIdle: root.setting("hideWhenIdle", false) === true
   readonly property bool requireFan: root.setting("requireFan", false) === true
+  readonly property bool showAllInBar: root.setting("showAllInBar", false) === true
   readonly property int maxRpm: Math.max(1000, Number(root.setting("maxRpm", 5000)) || 5000)
   readonly property int warnRpm: Math.max(500, Number(root.setting("warnRpm", 3000)) || 3000)
   readonly property int highRpm: Math.max(warnRpm, Number(root.setting("highRpm", 4000)) || 4000)
@@ -62,7 +63,12 @@ BarWidget {
       var r = hasVal ? Math.round(v) : 0
       var spun = !!fanEverSpun[i] || r > 0
       var adapterFans = Number(f.adapter_fans) || 1
-      if (f.is_gpu || adapterFans <= 2 || spun) {
+      var isSuperio = f.is_superio === true
+      var hasLabel = sanitizeText(f.label, "") !== ""
+      // Always show every fan on non-SuperIO controllers (laptop ECs, Apple SMC,
+      // AIO hubs, GPUs). On multi-header SuperIO motherboard chips, hide
+      // unconnected unlabeled 0-RPM headers until they spin up.
+      if (!isSuperio || adapterFans <= 2 || hasLabel || spun) {
         out.push({
           index: i,
           meta: f,
@@ -100,6 +106,16 @@ BarWidget {
 
   readonly property string barLabel: {
     if (!root.spinning || root.vertical) return "\u{F0210}"
+    if (root.showAllInBar && root.showFanList) {
+      var speeds = []
+      for (var i = 0; i < root.visibleFans.length && speeds.length < 3; i++) {
+        var vf = root.visibleFans[i]
+        if (vf && vf.hasVal && vf.rpm > 0) {
+          speeds.push(Commons.I18n.formatNumber(vf.rpm))
+        }
+      }
+      if (speeds.length > 1) return "\u{F0210} " + speeds.join(" · ")
+    }
     return "\u{F0210} " + Commons.I18n.formatNumber(root.rpm)
   }
 
@@ -109,6 +125,21 @@ BarWidget {
       return hasTemp
         ? strings.t("tooltip.passiveWithMax").arg(Commons.I18n.formatNumber(root.maxTempC, 1))
         : strings.t("tooltip.passive")
+    }
+    if (root.showFanList) {
+      var parts = []
+      for (var i = 0; i < root.visibleFans.length && i < 4; i++) {
+        var vf = root.visibleFans[i]
+        if (!vf) continue
+        var name = root.fanDisplayName(vf.meta)
+        var val = !vf.hasVal ? "—"
+          : (vf.rpm > 0 ? strings.t("rpm").arg(Commons.I18n.formatNumber(vf.rpm)) : strings.t("silent"))
+        parts.push(name + " " + val)
+      }
+      var listStr = parts.join(" · ")
+      return hasTemp
+        ? strings.t("tooltip.multiWithMax").arg(listStr).arg(Commons.I18n.formatNumber(root.maxTempC, 1))
+        : strings.t("tooltip.multi").arg(listStr)
     }
     if (root.spinning) {
       if (hasTemp) {
@@ -169,10 +200,28 @@ BarWidget {
     var lbl = sanitizeText(meta.label, "")
     if (lbl) return lbl
     var num = Number(meta.num) || 1
+    var multiAdapters = meta.multi_adapters === true
+    var adapterIdx = Number(meta.adapter_index) || 1
+    var adapterFans = Number(meta.adapter_fans) || 1
     if (meta.is_gpu) {
-      return (Number(meta.adapter_fans) || 1) > 1
+      if (multiAdapters) {
+        return adapterFans > 1
+          ? strings.t("fan.gpuAdapterNum")
+              .arg(Commons.I18n.formatNumber(adapterIdx))
+              .arg(Commons.I18n.formatNumber(num))
+          : strings.t("fan.gpuAdapter").arg(Commons.I18n.formatNumber(adapterIdx))
+      }
+      return adapterFans > 1
         ? strings.t("fan.gpuNum").arg(Commons.I18n.formatNumber(num))
         : strings.t("fan.gpu")
+    }
+    if (multiAdapters) {
+      var adapterName = sanitizeText(meta.adapter, "")
+      if (adapterName) {
+        return adapterFans > 1
+          ? strings.t("fan.adapterNum").arg(adapterName).arg(Commons.I18n.formatNumber(num))
+          : strings.t("fan.adapter").arg(adapterName)
+      }
     }
     return strings.t("fan.num").arg(Commons.I18n.formatNumber(num))
   }
@@ -223,8 +272,12 @@ BarWidget {
             path: String(f.path).trim(),
             label: sanitizeText(f.label, ""),
             num: safeBound(f.num, 1, 64, idx + 1),
+            adapter: sanitizeText(f.adapter, ""),
             is_gpu: f.is_gpu === true,
-            adapter_fans: safeBound(f.adapter_fans, 1, 64, 1)
+            is_superio: f.is_superio === true,
+            adapter_fans: safeBound(f.adapter_fans, 1, 64, 1),
+            adapter_index: safeBound(f.adapter_index, 1, 64, 1),
+            multi_adapters: f.multi_adapters === true
           })
           var r = safeBound(f.rpm, 0, 25000, -1)
           if (r >= 0) {
@@ -538,13 +591,13 @@ BarWidget {
         }
       }
 
-      // Fan speed meter bar (shown when a fan sensor is present)
+      // Single-fan speed meter bar (multi-fan systems show individual bars below)
       Rectangle {
         width: parent.width
         height: Style.space(4)
         radius: Math.min(height / 2, Style.cornerRadius)
         color: Util.alpha(Commons.Color.popups.text, 0.12)
-        visible: root.sensorFound
+        visible: root.sensorFound && !root.showFanList
 
         Rectangle {
           width: Math.round(parent.width * root.speedRatio)
@@ -563,52 +616,81 @@ BarWidget {
         }
       }
 
-      // Individual fans list (shown only on multi-fan systems)
+      // Individual fans list with per-fan animated speed bars (multi-fan systems)
       Column {
         id: fansCol
         width: parent.width
-        spacing: Style.spacing.xs
+        spacing: Style.spacing.md
         visible: root.showFanList
 
         Repeater {
           model: root.visibleFans
-          delegate: Item {
+          delegate: Column {
             required property var modelData
             readonly property int fanRpm: modelData.rpm
             readonly property bool fanSpinning: modelData.hasVal && fanRpm > 0
             readonly property bool fanHot: fanSpinning && fanRpm >= root.highRpm
             readonly property bool fanWarm: fanSpinning && fanRpm >= root.warnRpm && fanRpm < root.highRpm
+            readonly property real fanRatio: fanSpinning ? Math.max(0, Math.min(1, fanRpm / root.maxRpm)) : 0
 
             width: fansCol.width
-            height: Math.max(fanName.implicitHeight, fanSpeed.implicitHeight) + Style.spacing.xxs
+            spacing: Style.spacing.xs
 
-            Text {
-              id: fanName
-              textFormat: Text.PlainText
-              anchors.left: parent.left
-              anchors.right: fanSpeed.left
-              anchors.rightMargin: Style.spacing.md
-              anchors.verticalCenter: parent.verticalCenter
-              elide: Text.ElideRight
-              text: root.fanDisplayName(modelData.meta)
-              color: Util.alpha(Commons.Color.popups.text, 0.85)
-              font.family: Style.font.family
-              font.pixelSize: Style.font.bodySmall
+            Item {
+              width: parent.width
+              height: Math.max(fanName.implicitHeight, fanSpeed.implicitHeight)
+
+              Text {
+                id: fanName
+                textFormat: Text.PlainText
+                anchors.left: parent.left
+                anchors.right: fanSpeed.left
+                anchors.rightMargin: Style.spacing.md
+                anchors.verticalCenter: parent.verticalCenter
+                elide: Text.ElideRight
+                text: root.fanDisplayName(modelData.meta)
+                color: Util.alpha(Commons.Color.popups.text, 0.88)
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+              }
+
+              Text {
+                id: fanSpeed
+                textFormat: Text.PlainText
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                text: !modelData.hasVal ? "—"
+                  : (fanSpinning ? strings.t("rpm").arg(Commons.I18n.formatNumber(fanRpm)) : strings.t("silent"))
+                color: fanHot ? Commons.Color.urgent
+                  : (fanWarm ? Commons.Color.warning
+                  : (fanSpinning ? Commons.Color.popups.text : Util.alpha(Commons.Color.popups.text, 0.5)))
+                font.family: Style.font.family
+                font.pixelSize: Style.font.bodySmall
+                font.bold: fanHot || fanWarm
+              }
             }
 
-            Text {
-              id: fanSpeed
-              textFormat: Text.PlainText
-              anchors.right: parent.right
-              anchors.verticalCenter: parent.verticalCenter
-              text: !modelData.hasVal ? "—"
-                : (fanSpinning ? strings.t("rpm").arg(Commons.I18n.formatNumber(fanRpm)) : strings.t("silent"))
-              color: fanHot ? Commons.Color.urgent
-                : (fanWarm ? Commons.Color.warning
-                : (fanSpinning ? Commons.Color.popups.text : Util.alpha(Commons.Color.popups.text, 0.5)))
-              font.family: Style.font.family
-              font.pixelSize: Style.font.bodySmall
-              font.bold: fanHot || fanWarm
+            Rectangle {
+              width: parent.width
+              height: Style.space(3)
+              radius: Math.min(height / 2, Style.cornerRadius)
+              color: Util.alpha(Commons.Color.popups.text, 0.1)
+
+              Rectangle {
+                width: Math.round(parent.width * fanRatio)
+                height: parent.height
+                radius: parent.radius
+                color: fanHot ? Commons.Color.urgent
+                  : (fanWarm ? Commons.Color.warning : Commons.Color.accent)
+
+                Behavior on width {
+                  NumberAnimation {
+                    duration: Style.duration(180)
+                    easing.type: Easing.Bezier
+                    easing.bezierCurve: Style.easeOut
+                  }
+                }
+              }
             }
           }
         }

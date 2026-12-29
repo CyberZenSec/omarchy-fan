@@ -46,12 +46,22 @@ SUPERIO_PREFIXES = ("nct67", "nct66", "it87", "f718", "w83627", "lm7", "lm8", "l
 EC_EXACT_NAMES = frozenset({
     "thinkpad",
     "dell_smm",
+    "dell_ddv",
     "applesmc",
     "macsmc",
+    "macsmc_hwmon",
+    "macsmc-hwmon",
     "cros_ec",
+    "framework_laptop",
     "system76",
     "asus-ec-sensors",
+    "asus-nb-wmi",
+    "asus_wmi",
     "asus",
+    "hp-wmi",
+    "hp_wmi",
+    "lenovo_wmi",
+    "legion_hwmon",
     "gigabyte_wmi",
     "acer",
     "msi-ec",
@@ -216,15 +226,18 @@ def discover_thermal_sources():
     return cpu_paths, gpu_paths, npu_paths
 
 
-def discover_fans_and_board_temps(hint_dir="", has_cpu_temp=True):
+def discover_fans_and_board_temps(hint_dir="", has_cpu_temp=True, sys_root="/sys"):
     """Discover all readable system/GPU fan sensors and board/EC thermistors.
 
     Prefers non-GPU EC/SuperIO hwmon adapters over GPU adapters (e.g. nct6799
-    over amdgpu on desktops), discovers all fan1..fanN inputs naturally sorted,
-    filters unconnected/calibration SuperIO channels, and appends dedicated
-    chipset/RAM sensors (prom21_xhci, pch_*, spd5118, jc42) when present.
+    over amdgpu on desktops), discovers all fan1..fanN inputs in a deterministic
+    order (stable across spin-state changes so live streaming indices always
+    match startup discovery), filters unconnected/calibration SuperIO channels,
+    and appends dedicated chipset/RAM sensors (prom21_xhci, pch_*, spd5118,
+    jc42) when present.
     """
-    hwmon_dirs = sorted(glob.glob("/sys/class/hwmon/hwmon*"), key=natural_key)
+    hwmon_glob = os.path.join(sys_root, "class", "hwmon", "hwmon*")
+    hwmon_dirs = sorted(glob.glob(hwmon_glob), key=natural_key)
     non_gpu_groups = []
     gpu_groups = []
 
@@ -251,6 +264,7 @@ def discover_fans_and_board_temps(hint_dir="", has_cpu_temp=True):
             continue
 
         is_gpu = name_lower in GPU_HWMON_NAMES
+        superio = is_superio(name_lower)
         entries = []
         any_spinning = False
         for fp in fan_paths:
@@ -266,6 +280,7 @@ def discover_fans_and_board_temps(hint_dir="", has_cpu_temp=True):
                 "num": num,
                 "adapter": raw_name,
                 "is_gpu": is_gpu,
+                "is_superio": superio,
                 "adapter_fans": len(fan_paths),
                 "rpm": rpm,
             })
@@ -275,6 +290,7 @@ def discover_fans_and_board_temps(hint_dir="", has_cpu_temp=True):
             "name": raw_name,
             "name_lower": name_lower,
             "is_gpu": is_gpu,
+            "is_superio": superio,
             "any_spinning": any_spinning,
             "fans": entries,
         }
@@ -283,28 +299,44 @@ def discover_fans_and_board_temps(hint_dir="", has_cpu_temp=True):
         else:
             non_gpu_groups.append(group)
 
-    # Sort non-GPU groups: hinted dir (if non-GPU) first, then spinning ones first
-    def group_sort_key(g):
-        return (
-            0 if (hint_dir and g["dir"] == hint_dir) else 1,
-            0 if g["any_spinning"] else 1,
-            natural_key(g["dir"]),
-        )
+    # Keep fan adapter ordering deterministic (hint_dir first if non-GPU, then
+    # stable hwmon natural order) so fan_rpms[] indices NEVER shift between
+    # --discover and live popup streaming when fans start or stop spinning.
+    non_gpu_groups.sort(key=lambda g: (0 if (hint_dir and g["dir"] == hint_dir) else 1, natural_key(g["dir"])))
+    gpu_groups.sort(key=lambda g: natural_key(g["dir"]))
 
-    non_gpu_groups.sort(key=group_sort_key)
-    gpu_groups.sort(key=lambda g: (0 if g["any_spinning"] else 1, natural_key(g["dir"])))
+    # Select primary adapter for board/EC thermals & footer label
+    if non_gpu_groups:
+        primary = next((g for g in non_gpu_groups if hint_dir and g["dir"] == hint_dir), None)
+        if primary is None:
+            primary = next((g for g in non_gpu_groups if g["any_spinning"]), non_gpu_groups[0])
+    elif gpu_groups:
+        primary = next((g for g in gpu_groups if g["any_spinning"]), gpu_groups[0])
+    else:
+        primary = None
 
-    primary = non_gpu_groups[0] if non_gpu_groups else (gpu_groups[0] if gpu_groups else None)
     hwmon_dir = primary["dir"] if primary else ""
     adapter_name = primary["name"] if primary else ""
     adapter_lower = primary["name_lower"] if primary else ""
     adapter_is_ec = is_ec_adapter(adapter_lower) if primary else False
 
+    multi_non_gpu = len(non_gpu_groups) > 1
+    multi_gpu = len(gpu_groups) > 1
+
     fans = []
-    for grp in non_gpu_groups + gpu_groups:
+    for idx_g, grp in enumerate(non_gpu_groups):
         for f in grp["fans"]:
             if len(fans) >= MAX_FANS:
                 break
+            f["adapter_index"] = idx_g + 1
+            f["multi_adapters"] = multi_non_gpu
+            fans.append(f)
+    for idx_g, grp in enumerate(gpu_groups):
+        for f in grp["fans"]:
+            if len(fans) >= MAX_FANS:
+                break
+            f["adapter_index"] = idx_g + 1
+            f["multi_adapters"] = multi_gpu
             fans.append(f)
 
     # Board / EC temperatures
@@ -719,8 +751,12 @@ def run_discover(hint_dir=""):
                 "path": f["path"],
                 "label": f["label"],
                 "num": f["num"],
+                "adapter": f["adapter"],
                 "is_gpu": f["is_gpu"],
+                "is_superio": f["is_superio"],
                 "adapter_fans": f["adapter_fans"],
+                "adapter_index": f["adapter_index"],
+                "multi_adapters": f["multi_adapters"],
                 "rpm": f["rpm"],
             }
             for f in fans

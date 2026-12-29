@@ -8,6 +8,10 @@
   "fan.num": "Fan %1",
   "fan.gpu": "GPU Fan",
   "fan.gpuNum": "GPU Fan %1",
+  "fan.gpuAdapter": "GPU %1 Fan",
+  "fan.gpuAdapterNum": "GPU %1 Fan %2",
+  "fan.adapter": "%1 Fan",
+  "fan.adapterNum": "%1 Fan %2",
   "processors": "Processors",
   "cpu": "CPU",
   "gpu": "GPU",
@@ -37,6 +41,8 @@
   "tooltip.running": "Fan: %1 RPM",
   "tooltip.idleWithMax": "Fan: Silent · Max %1 °C",
   "tooltip.runningWithMax": "Fan: %1 RPM · Max %2 °C",
+  "tooltip.multi": "Fans: %1",
+  "tooltip.multiWithMax": "Fans: %1 · Max %2 °C",
   "tooltip.passive": "Thermals",
   "tooltip.passiveWithMax": "Thermals · Max %1 °C"
 }
